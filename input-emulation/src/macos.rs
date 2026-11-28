@@ -35,6 +35,7 @@ const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 const DISPLAY_WAKE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const DISPLAY_KEEP_AWAKE_INTERVAL: Duration = Duration::from_secs(30);
 const MODIFIER_RECONCILE_SETTLE: Duration = Duration::from_millis(50);
+const CURSOR_CACHE_TTL: Duration = Duration::from_millis(150);
 const K_IOPM_USER_ACTIVE_LOCAL: u32 = 0;
 const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
 
@@ -68,6 +69,78 @@ pub(crate) struct MacOSEmulation {
     pending_verify_clear: XMods,
     /// timestamp of the last modifier release or WindowServer reconciliation attempt
     last_modifier_reconcile: Option<Instant>,
+    /// local floating-point cursor accumulator to avoid racing async CGEvent::post
+    /// against synchronous WindowServer location reads and losing subpixel deltas
+    virtual_cursor: VirtualCursor,
+}
+
+#[derive(Default)]
+struct VirtualCursor {
+    pos: Option<(CGFloat, CGFloat)>,
+    last_updated: Option<Instant>,
+    delta_rem_x: CGFloat,
+    delta_rem_y: CGFloat,
+}
+
+impl VirtualCursor {
+    fn invalidate(&mut self) {
+        self.pos = None;
+        self.last_updated = None;
+        self.delta_rem_x = 0.0;
+        self.delta_rem_y = 0.0;
+    }
+
+    fn resolve(
+        &mut self,
+        now: Instant,
+        read_system_pos: impl FnOnce() -> Option<CGPoint>,
+    ) -> Option<(CGFloat, CGFloat)> {
+        if let (Some(pos), Some(last)) = (self.pos, self.last_updated) {
+            if now.saturating_duration_since(last) < CURSOR_CACHE_TTL {
+                return Some(pos);
+            }
+        }
+        let sys = read_system_pos()?;
+        let pos = (sys.x, sys.y);
+        self.pos = Some(pos);
+        self.last_updated = Some(now);
+        self.delta_rem_x = 0.0;
+        self.delta_rem_y = 0.0;
+        Some(pos)
+    }
+
+    fn advance(
+        &mut self,
+        now: Instant,
+        dx: CGFloat,
+        dy: CGFloat,
+        read_system_pos: impl FnOnce() -> Option<CGPoint>,
+        clamp: impl FnOnce(CGFloat, CGFloat, CGFloat, CGFloat) -> (CGFloat, CGFloat),
+    ) -> Option<(CGPoint, i64, i64)> {
+        let (cur_x, cur_y) = self.resolve(now, read_system_pos)?;
+        let (new_x, new_y) = clamp(cur_x, cur_y, dx, dy);
+        self.pos = Some((new_x, new_y));
+        self.last_updated = Some(now);
+
+        let total_dx = self.delta_rem_x + dx;
+        let total_dy = self.delta_rem_y + dy;
+        let int_dx = total_dx.round() as i64;
+        let int_dy = total_dy.round() as i64;
+        self.delta_rem_x = total_dx - (int_dx as CGFloat);
+        self.delta_rem_y = total_dy - (int_dy as CGFloat);
+
+        Some((CGPoint::new(new_x, new_y), int_dx, int_dy))
+    }
+
+    fn location_for_button(
+        &mut self,
+        now: Instant,
+        read_system_pos: impl FnOnce() -> Option<CGPoint>,
+    ) -> Option<CGPoint> {
+        let (x, y) = self.resolve(now, read_system_pos)?;
+        self.last_updated = Some(now);
+        Some(CGPoint::new(x, y))
+    }
 }
 
 /// Maps an evdev button code to the CGEventType used for drag events.
@@ -119,6 +192,7 @@ impl MacOSEmulation {
             last_user_activity: None,
             pending_verify_clear: XMods::empty(),
             last_modifier_reconcile: None,
+            virtual_cursor: VirtualCursor::default(),
         })
     }
 
@@ -198,11 +272,6 @@ impl MacOSEmulation {
             }
             self.last_modifier_reconcile = Some(now);
         }
-    }
-
-    fn get_mouse_location(&self) -> Option<CGPoint> {
-        let event: CGEvent = CGEvent::new(self.event_source.clone()).ok()?;
-        Some(event.location())
     }
 
     async fn spawn_repeat_task(&mut self, key: u16) {
@@ -618,19 +687,21 @@ impl Emulation for MacOSEmulation {
             Event::Pointer(pointer_event) => {
                 match pointer_event {
                     PointerEvent::Motion { time: _, dx, dy } => {
-                        let mut mouse_location = match self.get_mouse_location() {
-                            Some(l) => l,
+                        let now = Instant::now();
+                        let event_source = self.event_source.clone();
+                        let (mouse_location, int_dx, int_dy) = match self.virtual_cursor.advance(
+                            now,
+                            dx,
+                            dy,
+                            || CGEvent::new(event_source).ok().map(|e| e.location()),
+                            clamp_to_screen_space,
+                        ) {
+                            Some(res) => res,
                             None => {
                                 log::warn!("could not get mouse location!");
                                 return Ok(());
                             }
                         };
-
-                        let (new_mouse_x, new_mouse_y) =
-                            clamp_to_screen_space(mouse_location.x, mouse_location.y, dx, dy);
-
-                        mouse_location.x = new_mouse_x;
-                        mouse_location.y = new_mouse_y;
 
                         // If any button is held, emit a drag event for it;
                         // otherwise emit a normal mouse-moved event.
@@ -652,8 +723,8 @@ impl Emulation for MacOSEmulation {
                                 return Ok(());
                             }
                         };
-                        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx as i64);
-                        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy as i64);
+                        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, int_dx);
+                        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, int_dy);
                         event.post(CGEventTapLocation::HID);
                     }
                     PointerEvent::Button {
@@ -710,7 +781,17 @@ impl Emulation for MacOSEmulation {
                         }
 
                         log::debug!("click_state: {}", self.button_click_state);
-                        let location = self.get_mouse_location().unwrap();
+                        let now = Instant::now();
+                        let event_source = self.event_source.clone();
+                        let location = match self.virtual_cursor.location_for_button(now, || {
+                            CGEvent::new(event_source).ok().map(|e| e.location())
+                        }) {
+                            Some(l) => l,
+                            None => {
+                                log::warn!("could not get mouse location!");
+                                return Ok(());
+                            }
+                        };
                         let event = match CGEvent::new_mouse_event(
                             self.event_source.clone(),
                             event_type,
@@ -902,9 +983,12 @@ impl Emulation for MacOSEmulation {
         Ok(())
     }
 
-    async fn create(&mut self, _handle: EmulationHandle) {}
+    async fn create(&mut self, _handle: EmulationHandle) {
+        self.virtual_cursor.invalidate();
+    }
 
     async fn destroy(&mut self, _handle: EmulationHandle) {
+        self.virtual_cursor.invalidate();
         self.cancel_repeat_task().await;
         self.pressed_buttons.clear();
         let prev = self.modifier_state.replace(XMods::empty());
@@ -1017,11 +1101,12 @@ bitflags! {
 #[cfg(test)]
 mod tests {
     use super::{
-        DISPLAY_KEEP_AWAKE_INTERVAL, DISPLAY_WAKE_RETRY_INTERVAL, MAC_KEY_LEFT_COMMAND,
-        MAC_KEY_LEFT_CONTROL, MAC_KEY_LEFT_OPTION, MAC_KEY_LEFT_SHIFT, XMods,
-        is_user_activity_event, nearest_display, plan_modifier_reconcile, set_modifiers,
-        should_declare_user_activity, transient_modifier_keycodes, update_modifiers,
+        CURSOR_CACHE_TTL, DISPLAY_KEEP_AWAKE_INTERVAL, DISPLAY_WAKE_RETRY_INTERVAL,
+        MAC_KEY_LEFT_COMMAND, MAC_KEY_LEFT_CONTROL, MAC_KEY_LEFT_OPTION, MAC_KEY_LEFT_SHIFT,
+        VirtualCursor, XMods, is_user_activity_event, nearest_display, plan_modifier_reconcile,
+        set_modifiers, should_declare_user_activity, transient_modifier_keycodes, update_modifiers,
     };
+    use core_graphics::display::CGPoint;
     use core_graphics::event::CGEventFlags;
     use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
     use std::cell::Cell;
@@ -1214,5 +1299,102 @@ mod tests {
         );
         assert_eq!(still_pending, XMods::empty());
         assert!(keycodes.is_empty());
+    }
+
+    #[test]
+    fn virtual_cursor_accumulates_subpixel_deltas_without_rereading_windowserver() {
+        let mut cursor = VirtualCursor::default();
+        let t0 = Instant::now();
+        let mut sys_reads = 0;
+        let clamp = |x: f64, y: f64, dx: f64, dy: f64| (x + dx, y + dy);
+
+        let mut total_int_dx = 0;
+        let mut total_int_dy = 0;
+        let mut last_pos = CGPoint::new(0.0, 0.0);
+
+        for i in 0..10 {
+            let now = t0 + Duration::from_millis(i);
+            let (pos, int_dx, int_dy) = cursor
+                .advance(
+                    now,
+                    0.4,
+                    -0.3,
+                    || {
+                        sys_reads += 1;
+                        Some(CGPoint::new(100.0, 200.0))
+                    },
+                    clamp,
+                )
+                .unwrap();
+            last_pos = pos;
+            total_int_dx += int_dx;
+            total_int_dy += int_dy;
+        }
+
+        // Only the first motion reads from WindowServer; subsequent rapid packets
+        // accumulate locally even if WindowServer has not processed prior events yet.
+        assert_eq!(sys_reads, 1);
+        assert!((last_pos.x - 104.0).abs() < 1e-9);
+        assert!((last_pos.y - 197.0).abs() < 1e-9);
+        assert_eq!(total_int_dx, 4);
+        assert_eq!(total_int_dy, -3);
+    }
+
+    #[test]
+    fn virtual_cursor_resyncs_after_ttl_or_invalidate() {
+        let mut cursor = VirtualCursor::default();
+        let t0 = Instant::now();
+        let clamp = |x: f64, y: f64, dx: f64, dy: f64| (x + dx, y + dy);
+
+        let (pos, _, _) = cursor
+            .advance(t0, 5.0, 0.0, || Some(CGPoint::new(10.0, 20.0)), clamp)
+            .unwrap();
+        assert_eq!((pos.x, pos.y), (15.0, 20.0));
+
+        // After idle TTL elapses, pick up local trackpad/mouse movement from system.
+        let (pos, _, _) = cursor
+            .advance(
+                t0 + CURSOR_CACHE_TTL,
+                2.0,
+                3.0,
+                || Some(CGPoint::new(500.0, 600.0)),
+                clamp,
+            )
+            .unwrap();
+        assert_eq!((pos.x, pos.y), (502.0, 603.0));
+
+        // Explicit invalidate (e.g. peer leave/enter) also forces a fresh system read.
+        cursor.invalidate();
+        let (pos, _, _) = cursor
+            .advance(
+                t0 + CURSOR_CACHE_TTL + Duration::from_millis(1),
+                1.0,
+                1.0,
+                || Some(CGPoint::new(50.0, 60.0)),
+                clamp,
+            )
+            .unwrap();
+        assert_eq!((pos.x, pos.y), (51.0, 61.0));
+    }
+
+    #[test]
+    fn virtual_cursor_button_uses_latest_virtual_position() {
+        let mut cursor = VirtualCursor::default();
+        let t0 = Instant::now();
+        let clamp = |x: f64, y: f64, dx: f64, dy: f64| (x + dx, y + dy);
+
+        cursor
+            .advance(t0, 25.5, -10.5, || Some(CGPoint::new(100.0, 100.0)), clamp)
+            .unwrap();
+
+        let mut sys_reads = 0;
+        let btn_loc = cursor
+            .location_for_button(t0 + Duration::from_millis(2), || {
+                sys_reads += 1;
+                Some(CGPoint::new(100.0, 100.0))
+            })
+            .unwrap();
+        assert_eq!(sys_reads, 0);
+        assert_eq!((btn_loc.x, btn_loc.y), (125.5, 89.5));
     }
 }
