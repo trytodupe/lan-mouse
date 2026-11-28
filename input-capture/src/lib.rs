@@ -168,6 +168,7 @@ impl InputCapture {
     /// release mouse
     pub async fn release(&mut self) -> Result<(), CaptureError> {
         self.pressed_keys.clear();
+        self.pending.clear();
         self.capture.release().await
     }
 

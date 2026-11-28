@@ -758,6 +758,10 @@ impl Emulation for MacOSEmulation {
                             }
                         },
                     };
+                    let is_caps_lock = matches!(
+                        scancode::Linux::try_from(key),
+                        Ok(scancode::Linux::KeyCapsLock)
+                    );
                     let is_modifier = update_modifiers(&self.modifier_state, key, state);
                     if is_modifier {
                         // Modifier keys are posted as FlagsChanged events carrying
@@ -766,11 +770,16 @@ impl Emulation for MacOSEmulation {
                         // slot, so pressing a second modifier would cancel the first
                         // modifier's repeat task and post a keyUp while it is still
                         // physically held, tearing chords apart (issue #450, #357).
-                        modifier_key_event(
-                            self.event_source.clone(),
-                            code,
-                            self.modifier_state.get(),
-                        );
+                        //
+                        // macOS hardware keyboards emit FlagsChanged for Caps Lock
+                        // only on key-down when AlphaShift toggles, never on release.
+                        if !is_caps_lock || state == 1 {
+                            modifier_key_event(
+                                self.event_source.clone(),
+                                code,
+                                self.modifier_state.get(),
+                            );
+                        }
                     } else {
                         match state {
                             // pressed
@@ -864,12 +873,15 @@ fn set_modifiers(
     locked: u32,
     group: u32,
 ) {
-    let depressed = XMods::from_bits(depressed).unwrap_or_default();
-    let _latched = XMods::from_bits(latched).unwrap_or_default();
-    let locked = XMods::from_bits_truncate(locked);
-    let _group = XMods::from_bits(group).unwrap_or_default();
+    // XKB sets LockMask in `depressed` while Caps Lock is physically held down,
+    // including on the second press that unlocks it (`depressed=LockMask, locked=0`).
+    // Strip LockMask from `depressed` so only `locked` controls Caps Lock state.
+    let depressed = XMods::from_bits_truncate(depressed) & !XMods::LockMask;
+    let _latched = XMods::from_bits_truncate(latched);
+    let locked = XMods::from_bits_truncate(locked) & XMods::LockMask;
+    let _group = XMods::from_bits_truncate(group);
 
-    active_modifiers.replace(depressed | (locked & XMods::LockMask));
+    active_modifiers.replace(depressed | locked);
 }
 
 fn to_cgevent_flags(depressed: XMods) -> CGEventFlags {
@@ -916,11 +928,13 @@ bitflags! {
 mod tests {
     use super::{
         DISPLAY_KEEP_AWAKE_INTERVAL, DISPLAY_WAKE_RETRY_INTERVAL, MAC_KEY_LEFT_COMMAND,
-        MAC_KEY_LEFT_CONTROL, MAC_KEY_LEFT_OPTION, MAC_KEY_LEFT_SHIFT, is_user_activity_event,
-        nearest_display, should_declare_user_activity, transient_modifier_keycodes,
+        MAC_KEY_LEFT_CONTROL, MAC_KEY_LEFT_OPTION, MAC_KEY_LEFT_SHIFT, XMods,
+        is_user_activity_event, nearest_display, set_modifiers, should_declare_user_activity,
+        transient_modifier_keycodes, update_modifiers,
     };
     use core_graphics::event::CGEventFlags;
-    use input_event::{Event, KeyboardEvent, PointerEvent};
+    use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
+    use std::cell::Cell;
     use std::time::{Duration, Instant};
 
     const LEFT: (u32, (f64, f64, f64, f64)) = (1, (0., 0., 1920., 1080.));
@@ -1052,5 +1066,36 @@ mod tests {
                 group: 0,
             }
         )));
+    }
+
+    #[test]
+    fn caps_lock_unlock_survives_xkb_depressed_lock_mask() {
+        let mods = Cell::new(XMods::empty());
+        let caps = scancode::Linux::KeyCapsLock as u32;
+        let lock_bit = XMods::LockMask.bits();
+
+        // 1st press: toggles LockMask on; XKB sends depressed=LockMask, locked=LockMask.
+        assert!(update_modifiers(&mods, caps, 1));
+        assert_eq!(mods.get(), XMods::LockMask);
+        set_modifiers(&mods, lock_bit, 0, lock_bit, 0);
+        assert_eq!(mods.get(), XMods::LockMask);
+
+        // 1st release: stays locked.
+        assert!(update_modifiers(&mods, caps, 0));
+        assert_eq!(mods.get(), XMods::LockMask);
+        set_modifiers(&mods, 0, 0, lock_bit, 0);
+        assert_eq!(mods.get(), XMods::LockMask);
+
+        // 2nd press: toggles LockMask off; XKB still reports depressed=LockMask while held.
+        assert!(update_modifiers(&mods, caps, 1));
+        assert_eq!(mods.get(), XMods::empty());
+        set_modifiers(&mods, lock_bit, 0, 0, 0);
+        assert_eq!(mods.get(), XMods::empty());
+
+        // 2nd release: remains unlocked.
+        assert!(update_modifiers(&mods, caps, 0));
+        assert_eq!(mods.get(), XMods::empty());
+        set_modifiers(&mods, 0, 0, 0, 0);
+        assert_eq!(mods.get(), XMods::empty());
     }
 }

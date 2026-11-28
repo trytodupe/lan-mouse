@@ -371,6 +371,13 @@ impl CaptureTask {
                 .expect("channel closed");
         }
 
+        // Ignore stray input events arriving after capture release (e.g. a
+        // queued wl_keyboard::Modifiers event sitting behind the release-bind key).
+        if matches!(event, CaptureEvent::Input(_)) && self.active_client != Some(handle) {
+            log::debug!("ignoring stray capture event for inactive client {handle}: {event:?}");
+            return Ok(());
+        }
+
         let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
 
         let event = match event {
@@ -444,6 +451,7 @@ impl CaptureTask {
                 log::warn!("failed to send Leave to client {handle}: {e}");
             }
         }
+        self.state = State::WaitingForAck;
         capture.release().await
     }
 }

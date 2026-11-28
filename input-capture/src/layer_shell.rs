@@ -475,6 +475,10 @@ impl State {
     }
 
     fn ungrab(&mut self) {
+        // Drop any queued Wayland events (such as a wl_keyboard::Modifiers
+        // event dispatched right behind the release-bind key press).
+        self.pending_events.clear();
+
         // get focused client
         let window = match self.focused.as_ref() {
             Some(focused) => focused,
