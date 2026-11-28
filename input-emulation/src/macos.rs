@@ -5,6 +5,7 @@ use core_foundation::{base::TCFType, string::CFString};
 use core_foundation_sys::preferences::{
     CFPreferencesGetAppBooleanValue, kCFPreferencesAnyApplication,
 };
+use core_foundation_sys::string::CFStringRef;
 use core_graphics::base::CGFloat;
 use core_graphics::display::{
     CGDirectDisplayID, CGDisplay, CGDisplayBounds, CGGetDisplaysWithRect, CGPoint, CGRect, CGSize,
@@ -31,6 +32,10 @@ use super::error::MacOSEmulationCreationError;
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+const DISPLAY_WAKE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const DISPLAY_KEEP_AWAKE_INTERVAL: Duration = Duration::from_secs(30);
+const K_IOPM_USER_ACTIVE_LOCAL: u32 = 0;
+const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
 
 pub(crate) struct MacOSEmulation {
     /// global event source for all events
@@ -51,6 +56,12 @@ pub(crate) struct MacOSEmulation {
     notify_repeat_task: Arc<Notify>,
     /// cached key for `natural_scroll_enabled`
     natural_scroll_key: CFString,
+    /// cached reason string for IOKit display wake assertions
+    wake_reason: CFString,
+    /// IOKit assertion ID returned by `IOPMAssertionDeclareUserActivity`
+    wake_assertion_id: u32,
+    /// timestamp of the last `IOPMAssertionDeclareUserActivity` call
+    last_user_activity: Option<Instant>,
 }
 
 /// Maps an evdev button code to the CGEventType used for drag events.
@@ -97,7 +108,51 @@ impl MacOSEmulation {
             notify_repeat_task: Arc::new(Notify::new()),
             modifier_state: Rc::new(Cell::new(XMods::empty())),
             natural_scroll_key: CFString::new("com.apple.swipescrolldirection"),
+            wake_reason: CFString::new("lan-mouse remote input"),
+            wake_assertion_id: 0,
+            last_user_activity: None,
         })
+    }
+
+    fn declare_user_activity(&mut self) {
+        let display_asleep = unsafe { CGDisplayIsAsleep(CGMainDisplayID()) != 0 };
+        let now = Instant::now();
+        if !should_declare_user_activity(display_asleep, self.last_user_activity, now) {
+            return;
+        }
+        let status = unsafe {
+            IOPMAssertionDeclareUserActivity(
+                self.wake_reason.as_concrete_TypeRef(),
+                K_IOPM_USER_ACTIVE_LOCAL,
+                &mut self.wake_assertion_id,
+            )
+        };
+        if status == 0 {
+            self.last_user_activity = Some(now);
+            if display_asleep {
+                log::info!(
+                    "woke sleeping macOS display via IOPMAssertionDeclareUserActivity (id={})",
+                    self.wake_assertion_id
+                );
+            }
+        } else {
+            log::warn!("IOPMAssertionDeclareUserActivity failed with status {status}");
+        }
+    }
+
+    fn clear_stuck_system_modifiers(&self, extra_flags: CGEventFlags) {
+        let system_flags = CGEventFlags::from_bits_retain(unsafe {
+            CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE)
+        });
+        let stuck_keycodes = transient_modifier_keycodes(system_flags | extra_flags);
+        if !stuck_keycodes.is_empty() {
+            log::debug!(
+                "clearing stuck macOS modifiers: system={system_flags:?} extra={extra_flags:?} keycodes={stuck_keycodes:?}"
+            );
+            for keycode in stuck_keycodes {
+                modifier_key_event(self.event_source.clone(), keycode, XMods::empty());
+            }
+        }
     }
 
     fn get_mouse_location(&self) -> Option<CGPoint> {
@@ -184,6 +239,18 @@ fn request_input_control_permission() -> bool {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGPreflightPostEventAccess() -> bool;
+    fn CGMainDisplayID() -> CGDirectDisplayID;
+    fn CGDisplayIsAsleep(display: CGDirectDisplayID) -> u32;
+    fn CGEventSourceFlagsState(state_id: i32) -> u64;
+}
+
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    fn IOPMAssertionDeclareUserActivity(
+        assertion_name: CFStringRef,
+        user_type: u32,
+        assertion_id: *mut u32,
+    ) -> i32;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -191,11 +258,62 @@ extern "C" {
     fn AXIsProcessTrusted() -> bool;
 }
 
+/// Mac virtual key codes for transient modifiers (HIToolbox/Events.h).
+const MAC_KEY_LEFT_COMMAND: u16 = 0x37;
+const MAC_KEY_LEFT_SHIFT: u16 = 0x38;
+const MAC_KEY_LEFT_OPTION: u16 = 0x3A;
+const MAC_KEY_LEFT_CONTROL: u16 = 0x3B;
+
 /// Mac virtual key codes for the four arrow keys.
 const MAC_KEY_LEFT: u16 = 0x7B;
 const MAC_KEY_RIGHT: u16 = 0x7C;
 const MAC_KEY_DOWN: u16 = 0x7D;
 const MAC_KEY_UP: u16 = 0x7E;
+
+fn should_declare_user_activity(
+    display_asleep: bool,
+    last_activity: Option<Instant>,
+    now: Instant,
+) -> bool {
+    match last_activity {
+        None => true,
+        Some(last) => {
+            let elapsed = now.saturating_duration_since(last);
+            if display_asleep {
+                elapsed >= DISPLAY_WAKE_RETRY_INTERVAL
+            } else {
+                elapsed >= DISPLAY_KEEP_AWAKE_INTERVAL
+            }
+        }
+    }
+}
+
+fn is_user_activity_event(event: &Event) -> bool {
+    match event {
+        Event::Pointer(_) => true,
+        Event::Keyboard(KeyboardEvent::Key { state, .. }) => *state != 0,
+        Event::Keyboard(KeyboardEvent::Modifiers { depressed, .. }) => *depressed != 0,
+    }
+}
+
+/// Returns the macOS virtual keycodes for any non-locking modifiers set in `flags`.
+/// Caps Lock (`CGEventFlagAlphaShift`) is intentionally excluded so lock state is preserved.
+fn transient_modifier_keycodes(flags: CGEventFlags) -> Vec<u16> {
+    let mut keycodes = Vec::new();
+    if flags.contains(CGEventFlags::CGEventFlagShift) {
+        keycodes.push(MAC_KEY_LEFT_SHIFT);
+    }
+    if flags.contains(CGEventFlags::CGEventFlagControl) {
+        keycodes.push(MAC_KEY_LEFT_CONTROL);
+    }
+    if flags.contains(CGEventFlags::CGEventFlagAlternate) {
+        keycodes.push(MAC_KEY_LEFT_OPTION);
+    }
+    if flags.contains(CGEventFlags::CGEventFlagCommand) {
+        keycodes.push(MAC_KEY_LEFT_COMMAND);
+    }
+    keycodes
+}
 
 fn is_arrow_key(key: u16) -> bool {
     matches!(
@@ -421,6 +539,9 @@ impl Emulation for MacOSEmulation {
         _handle: EmulationHandle,
     ) -> Result<(), EmulationError> {
         log::trace!("{event:?}");
+        if is_user_activity_event(&event) {
+            self.declare_user_activity();
+        }
         match event {
             Event::Pointer(pointer_event) => {
                 match pointer_event {
@@ -664,13 +785,19 @@ impl Emulation for MacOSEmulation {
                     locked,
                     group,
                 } => {
-                    // Only update internal modifier state here. The per-key handler
-                    // above already posts a FlagsChanged event (with the real
-                    // keycode) for each modifier Key event the client sends
-                    // alongside this state update. Posting one here as well would
-                    // duplicate it — and with the old bare CGEvent it injected a
-                    // phantom keycode-0 ("A") key on every modifier change (#450).
+                    // Update internal modifier state. During normal typing, each
+                    // modifier release arrives as a Key(state=0) event before this
+                    // summary update, so `cleared` is empty and no duplicate
+                    // FlagsChanged is emitted. If a modifier Key-up was dropped or
+                    // skipped (e.g. during release_bind or wake), emit clearing
+                    // FlagsChanged events so macOS does not leave modifiers stuck.
+                    let prev = self.modifier_state.get();
                     set_modifiers(&self.modifier_state, depressed, latched, locked, group);
+                    let next = self.modifier_state.get();
+                    let cleared = prev.difference(next);
+                    for keycode in transient_modifier_keycodes(to_cgevent_flags(cleared)) {
+                        modifier_key_event(self.event_source.clone(), keycode, next);
+                    }
                 }
             },
         }
@@ -680,7 +807,12 @@ impl Emulation for MacOSEmulation {
 
     async fn create(&mut self, _handle: EmulationHandle) {}
 
-    async fn destroy(&mut self, _handle: EmulationHandle) {}
+    async fn destroy(&mut self, _handle: EmulationHandle) {
+        self.cancel_repeat_task().await;
+        self.pressed_buttons.clear();
+        let prev_flags = to_cgevent_flags(self.modifier_state.replace(XMods::empty()));
+        self.clear_stuck_system_modifiers(prev_flags);
+    }
 
     async fn terminate(&mut self) {}
 }
@@ -782,7 +914,14 @@ bitflags! {
 
 #[cfg(test)]
 mod tests {
-    use super::nearest_display;
+    use super::{
+        DISPLAY_KEEP_AWAKE_INTERVAL, DISPLAY_WAKE_RETRY_INTERVAL, MAC_KEY_LEFT_COMMAND,
+        MAC_KEY_LEFT_CONTROL, MAC_KEY_LEFT_OPTION, MAC_KEY_LEFT_SHIFT, is_user_activity_event,
+        nearest_display, should_declare_user_activity, transient_modifier_keycodes,
+    };
+    use core_graphics::event::CGEventFlags;
+    use input_event::{Event, KeyboardEvent, PointerEvent};
+    use std::time::{Duration, Instant};
 
     const LEFT: (u32, (f64, f64, f64, f64)) = (1, (0., 0., 1920., 1080.));
     const RIGHT: (u32, (f64, f64, f64, f64)) = (2, (1920., 0., 3840., 1080.));
@@ -818,5 +957,100 @@ mod tests {
         let below_right = (3, (1920., 1080., 3840., 2160.));
         assert_eq!(nearest_display(-50., -50., [below_right, LEFT]), Some(1));
         assert_eq!(nearest_display(4000., 2500., [LEFT, below_right]), Some(3));
+    }
+
+    #[test]
+    fn transient_modifier_keycodes_extracts_stuck_mods_and_ignores_caps_lock() {
+        let stuck = CGEventFlags::CGEventFlagShift
+            | CGEventFlags::CGEventFlagCommand
+            | CGEventFlags::CGEventFlagAlphaShift
+            | CGEventFlags::CGEventFlagNonCoalesced;
+        assert_eq!(
+            transient_modifier_keycodes(stuck),
+            vec![MAC_KEY_LEFT_SHIFT, MAC_KEY_LEFT_COMMAND]
+        );
+
+        let all = CGEventFlags::CGEventFlagShift
+            | CGEventFlags::CGEventFlagControl
+            | CGEventFlags::CGEventFlagAlternate
+            | CGEventFlags::CGEventFlagCommand;
+        assert_eq!(
+            transient_modifier_keycodes(all),
+            vec![
+                MAC_KEY_LEFT_SHIFT,
+                MAC_KEY_LEFT_CONTROL,
+                MAC_KEY_LEFT_OPTION,
+                MAC_KEY_LEFT_COMMAND,
+            ]
+        );
+
+        assert!(
+            transient_modifier_keycodes(
+                CGEventFlags::CGEventFlagAlphaShift | CGEventFlags::CGEventFlagNonCoalesced
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn user_activity_throttling_wakes_immediately_and_rate_limits() {
+        let t0 = Instant::now();
+        assert!(should_declare_user_activity(true, None, t0));
+        assert!(should_declare_user_activity(false, None, t0));
+
+        assert!(!should_declare_user_activity(
+            true,
+            Some(t0),
+            t0 + Duration::from_millis(500)
+        ));
+        assert!(should_declare_user_activity(
+            true,
+            Some(t0),
+            t0 + DISPLAY_WAKE_RETRY_INTERVAL
+        ));
+
+        assert!(!should_declare_user_activity(
+            false,
+            Some(t0),
+            t0 + Duration::from_secs(10)
+        ));
+        assert!(should_declare_user_activity(
+            false,
+            Some(t0),
+            t0 + DISPLAY_KEEP_AWAKE_INTERVAL
+        ));
+    }
+
+    #[test]
+    fn cleanup_events_do_not_count_as_user_activity() {
+        assert!(is_user_activity_event(&Event::Pointer(
+            PointerEvent::Motion {
+                time: 0,
+                dx: 1.0,
+                dy: 0.0,
+            }
+        )));
+        assert!(is_user_activity_event(&Event::Keyboard(
+            KeyboardEvent::Key {
+                time: 0,
+                key: 30,
+                state: 1,
+            }
+        )));
+        assert!(!is_user_activity_event(&Event::Keyboard(
+            KeyboardEvent::Key {
+                time: 0,
+                key: 30,
+                state: 0,
+            }
+        )));
+        assert!(!is_user_activity_event(&Event::Keyboard(
+            KeyboardEvent::Modifiers {
+                depressed: 0,
+                latched: 0,
+                locked: 0,
+                group: 0,
+            }
+        )));
     }
 }
