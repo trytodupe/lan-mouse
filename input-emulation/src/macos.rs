@@ -34,6 +34,7 @@ const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 const DISPLAY_WAKE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const DISPLAY_KEEP_AWAKE_INTERVAL: Duration = Duration::from_secs(30);
+const MODIFIER_RECONCILE_SETTLE: Duration = Duration::from_millis(50);
 const K_IOPM_USER_ACTIVE_LOCAL: u32 = 0;
 const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
 
@@ -62,6 +63,11 @@ pub(crate) struct MacOSEmulation {
     wake_assertion_id: u32,
     /// timestamp of the last `IOPMAssertionDeclareUserActivity` call
     last_user_activity: Option<Instant>,
+    /// transient modifiers released by remote input whose WindowServer clearance
+    /// has not yet been confirmed (e.g. if lockscreen SecureInput swallowed release)
+    pending_verify_clear: XMods,
+    /// timestamp of the last modifier release or WindowServer reconciliation attempt
+    last_modifier_reconcile: Option<Instant>,
 }
 
 /// Maps an evdev button code to the CGEventType used for drag events.
@@ -111,6 +117,8 @@ impl MacOSEmulation {
             wake_reason: CFString::new("lan-mouse remote input"),
             wake_assertion_id: 0,
             last_user_activity: None,
+            pending_verify_clear: XMods::empty(),
+            last_modifier_reconcile: None,
         })
     }
 
@@ -152,6 +160,43 @@ impl MacOSEmulation {
             for keycode in stuck_keycodes {
                 modifier_key_event(self.event_source.clone(), keycode, XMods::empty());
             }
+        }
+    }
+
+    fn note_modifiers_released(&mut self, released: XMods) {
+        let released = released & !XMods::LockMask;
+        if !released.is_empty() {
+            self.pending_verify_clear |= released;
+            self.last_modifier_reconcile = Some(Instant::now());
+        }
+    }
+
+    fn reconcile_released_modifiers(&mut self) {
+        if self.pending_verify_clear.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .last_modifier_reconcile
+            .is_some_and(|t| now.saturating_duration_since(t) < MODIFIER_RECONCILE_SETTLE)
+        {
+            return;
+        }
+        let system_flags = CGEventFlags::from_bits_retain(unsafe {
+            CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE)
+        });
+        let active = self.modifier_state.get();
+        let (still_pending, keycodes) =
+            plan_modifier_reconcile(self.pending_verify_clear, active, system_flags);
+        self.pending_verify_clear = still_pending;
+        if !keycodes.is_empty() {
+            log::debug!(
+                "re-clearing macOS modifiers still latched in WindowServer: system={system_flags:?} active={active:?} keycodes={keycodes:?}"
+            );
+            for keycode in keycodes {
+                modifier_key_event(self.event_source.clone(), keycode, active);
+            }
+            self.last_modifier_reconcile = Some(now);
         }
     }
 
@@ -313,6 +358,32 @@ fn transient_modifier_keycodes(flags: CGEventFlags) -> Vec<u16> {
         keycodes.push(MAC_KEY_LEFT_COMMAND);
     }
     keycodes
+}
+
+/// Computes which previously released remote modifiers are still latched in
+/// WindowServer (`system_flags`) and need clearing `FlagsChanged` events.
+fn plan_modifier_reconcile(
+    pending: XMods,
+    active: XMods,
+    system_flags: CGEventFlags,
+) -> (XMods, Vec<u16>) {
+    let check = (pending & !XMods::LockMask).difference(active);
+    let stuck_flags = system_flags & to_cgevent_flags(check);
+    let keycodes = transient_modifier_keycodes(stuck_flags);
+    let mut still_pending = XMods::empty();
+    if stuck_flags.contains(CGEventFlags::CGEventFlagShift) {
+        still_pending |= XMods::ShiftMask;
+    }
+    if stuck_flags.contains(CGEventFlags::CGEventFlagControl) {
+        still_pending |= XMods::ControlMask;
+    }
+    if stuck_flags.contains(CGEventFlags::CGEventFlagAlternate) {
+        still_pending |= XMods::Mod1Mask;
+    }
+    if stuck_flags.contains(CGEventFlags::CGEventFlagCommand) {
+        still_pending |= XMods::Mod4Mask;
+    }
+    (still_pending, keycodes)
 }
 
 fn is_arrow_key(key: u16) -> bool {
@@ -541,6 +612,7 @@ impl Emulation for MacOSEmulation {
         log::trace!("{event:?}");
         if is_user_activity_event(&event) {
             self.declare_user_activity();
+            self.reconcile_released_modifiers();
         }
         match event {
             Event::Pointer(pointer_event) => {
@@ -662,6 +734,16 @@ impl Emulation for MacOSEmulation {
                                 btn_num,
                             );
                         }
+                        // Strip any stale modifier bits that were released remotely
+                        // (e.g. during lockscreen SecureInput) so a left-click cannot
+                        // inherit a latched Ctrl flag and turn into a right-click.
+                        if !self.pending_verify_clear.is_empty() {
+                            let stale = to_cgevent_flags(
+                                self.pending_verify_clear
+                                    .difference(self.modifier_state.get()),
+                            );
+                            event.set_flags(event.get_flags().difference(stale));
+                        }
                         event.post(CGEventTapLocation::HID);
                     }
                     PointerEvent::Axis {
@@ -762,8 +844,12 @@ impl Emulation for MacOSEmulation {
                         scancode::Linux::try_from(key),
                         Ok(scancode::Linux::KeyCapsLock)
                     );
+                    let prev_mods = self.modifier_state.get();
                     let is_modifier = update_modifiers(&self.modifier_state, key, state);
                     if is_modifier {
+                        let next_mods = self.modifier_state.get();
+                        self.pending_verify_clear.remove(next_mods);
+                        self.note_modifiers_released(prev_mods.difference(next_mods));
                         // Modifier keys are posted as FlagsChanged events carrying
                         // their real keycode (see modifier_key_event). They must NOT
                         // enter the key-repeat machinery: there is only one repeat
@@ -777,7 +863,7 @@ impl Emulation for MacOSEmulation {
                             modifier_key_event(
                                 self.event_source.clone(),
                                 code,
-                                self.modifier_state.get(),
+                                next_mods,
                             );
                         }
                     } else {
@@ -804,6 +890,8 @@ impl Emulation for MacOSEmulation {
                     set_modifiers(&self.modifier_state, depressed, latched, locked, group);
                     let next = self.modifier_state.get();
                     let cleared = prev.difference(next);
+                    self.pending_verify_clear.remove(next);
+                    self.note_modifiers_released(cleared);
                     for keycode in transient_modifier_keycodes(to_cgevent_flags(cleared)) {
                         modifier_key_event(self.event_source.clone(), keycode, next);
                     }
@@ -819,8 +907,10 @@ impl Emulation for MacOSEmulation {
     async fn destroy(&mut self, _handle: EmulationHandle) {
         self.cancel_repeat_task().await;
         self.pressed_buttons.clear();
-        let prev_flags = to_cgevent_flags(self.modifier_state.replace(XMods::empty()));
+        let prev = self.modifier_state.replace(XMods::empty());
+        let prev_flags = to_cgevent_flags(prev);
         self.clear_stuck_system_modifiers(prev_flags);
+        self.note_modifiers_released(prev);
     }
 
     async fn terminate(&mut self) {}
@@ -929,8 +1019,8 @@ mod tests {
     use super::{
         DISPLAY_KEEP_AWAKE_INTERVAL, DISPLAY_WAKE_RETRY_INTERVAL, MAC_KEY_LEFT_COMMAND,
         MAC_KEY_LEFT_CONTROL, MAC_KEY_LEFT_OPTION, MAC_KEY_LEFT_SHIFT, XMods,
-        is_user_activity_event, nearest_display, set_modifiers, should_declare_user_activity,
-        transient_modifier_keycodes, update_modifiers,
+        is_user_activity_event, nearest_display, plan_modifier_reconcile, set_modifiers,
+        should_declare_user_activity, transient_modifier_keycodes, update_modifiers,
     };
     use core_graphics::event::CGEventFlags;
     use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
@@ -1097,5 +1187,32 @@ mod tests {
         assert_eq!(mods.get(), XMods::empty());
         set_modifiers(&mods, 0, 0, 0, 0);
         assert_eq!(mods.get(), XMods::empty());
+    }
+
+    #[test]
+    fn reconcile_clears_latched_released_modifiers_and_ignores_unrelated_flags() {
+        // After Ctrl+Cmd+Q lockscreen, Ctrl stayed latched while Cmd cleared and
+        // physical Shift might be held independently on the Mac keyboard.
+        let pending = XMods::ControlMask | XMods::Mod4Mask;
+        let system = CGEventFlags::CGEventFlagControl | CGEventFlags::CGEventFlagShift;
+        let (still_pending, keycodes) =
+            plan_modifier_reconcile(pending, XMods::empty(), system);
+        assert_eq!(still_pending, XMods::ControlMask);
+        assert_eq!(keycodes, vec![MAC_KEY_LEFT_CONTROL]);
+
+        // Once WindowServer clears Ctrl, pending drains to empty.
+        let (still_pending, keycodes) =
+            plan_modifier_reconcile(still_pending, XMods::empty(), CGEventFlags::CGEventFlagShift);
+        assert_eq!(still_pending, XMods::empty());
+        assert!(keycodes.is_empty());
+
+        // Actively held remote Ctrl must not be cleared.
+        let (still_pending, keycodes) = plan_modifier_reconcile(
+            XMods::ControlMask,
+            XMods::ControlMask,
+            CGEventFlags::CGEventFlagControl,
+        );
+        assert_eq!(still_pending, XMods::empty());
+        assert!(keycodes.is_empty());
     }
 }
