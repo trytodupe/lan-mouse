@@ -1,0 +1,42 @@
+name: "Build macOS arm64"
+
+on:
+  push:
+    branches: [ "macos-fixes" ]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install dependencies
+        run: |
+          brew install --cask inkscape
+          brew install gtk4 libadwaita imagemagick librsvg
+      - name: Run unit tests
+        run: |
+          cargo test -p input-capture -p input-emulation
+      - name: Release build
+        run: |
+          cargo build --release
+      - name: Make icns
+        run: scripts/makeicns.sh
+      - name: Install cargo-bundle
+        run: cargo install cargo-bundle
+      - name: Bundle Lan Mouse.app
+        run: |
+          cargo bundle --release
+          scripts/copy-macos-dylib.sh "target/release/bundle/osx/Lan Mouse.app/Contents/MacOS/lan-mouse"
+      - name: Zip bundle
+        run: |
+          cd target/release/bundle/osx
+          zip -r "lan-mouse-macos-arm64.zip" "Lan Mouse.app"
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lan-mouse-macos-arm64
+          path: target/release/bundle/osx/lan-mouse-macos-arm64.zip
