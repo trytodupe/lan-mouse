@@ -20,6 +20,7 @@ use core_graphics::{
 use futures_core::Stream;
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
+    scancode,
 };
 use keycode::{KeyMap, KeyMapping};
 use libc::c_void;
@@ -234,6 +235,7 @@ impl InputCaptureState {
             .ok_or(CaptureError::CoreGraphics(kCGErrorFailure))?;
         CGDisplay::warp_mouse_cursor_position(anchor).map_err(CaptureError::WarpCursor)?;
         self.enter_position = Some(anchor);
+        self.modifier_state = xmods_from_cg_flags(event.get_flags());
         set_capturing_notify_state(true);
         Ok(())
     }
@@ -303,6 +305,74 @@ impl InputCaptureState {
     }
 }
 
+fn xmods_from_cg_flags(cg_flags: CGEventFlags) -> XMods {
+    let mut mods = XMods::empty();
+    if cg_flags.contains(CGEventFlags::CGEventFlagShift) {
+        mods |= XMods::ShiftMask;
+    }
+    if cg_flags.contains(CGEventFlags::CGEventFlagControl) {
+        mods |= XMods::ControlMask;
+    }
+    if cg_flags.contains(CGEventFlags::CGEventFlagAlternate) {
+        mods |= XMods::Mod1Mask;
+    }
+    if cg_flags.contains(CGEventFlags::CGEventFlagCommand) {
+        mods |= XMods::Mod4Mask;
+    }
+    if cg_flags.contains(CGEventFlags::CGEventFlagAlphaShift) {
+        mods |= XMods::LockMask;
+    }
+    mods
+}
+
+fn push_flags_changed_events(
+    key: Option<u32>,
+    cg_flags: CGEventFlags,
+    modifier_state: &mut XMods,
+    result: &mut Vec<CaptureEvent>,
+) {
+    let depressed = xmods_from_cg_flags(cg_flags);
+    let mods_locked = depressed & XMods::LockMask;
+    let prev = *modifier_state;
+    *modifier_state = depressed;
+
+    if let Some(key) = key {
+        if key == scancode::Linux::KeyCapsLock as u32 {
+            // macOS fires a single FlagsChanged per Caps Lock tap toggling AlphaShift
+            // without a separate key-up event. Synthesize a full press+release tap on
+            // every AlphaShift transition so Linux XKB LockMods toggles 1:1 instead of
+            // holding KeyCapsLock down across taps (which causes an AAAa 4-tap cycle).
+            if (depressed & XMods::LockMask) != (prev & XMods::LockMask) {
+                result.push(CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+                    time: 0,
+                    key,
+                    state: 1,
+                })));
+                result.push(CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+                    time: 0,
+                    key,
+                    state: 0,
+                })));
+            }
+        } else {
+            let state = if depressed > prev { 1 } else { 0 };
+            result.push(CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+                time: 0,
+                key,
+                state,
+            })));
+        }
+    }
+
+    let modifier_event = KeyboardEvent::Modifiers {
+        depressed: (depressed & !XMods::LockMask).bits(),
+        latched: 0,
+        locked: mods_locked.bits(),
+        group: 0,
+    };
+    result.push(CaptureEvent::Input(Event::Keyboard(modifier_event)));
+}
+
 fn get_events(
     ev_type: &CGEventType,
     ev: &CGEvent,
@@ -343,48 +413,12 @@ fn get_events(
             })));
         }
         CGEventType::FlagsChanged => {
-            let mut depressed = XMods::empty();
-            let mut mods_locked = XMods::empty();
-            let cg_flags = ev.get_flags();
-
-            if cg_flags.contains(CGEventFlags::CGEventFlagShift) {
-                depressed |= XMods::ShiftMask;
-            }
-            if cg_flags.contains(CGEventFlags::CGEventFlagControl) {
-                depressed |= XMods::ControlMask;
-            }
-            if cg_flags.contains(CGEventFlags::CGEventFlagAlternate) {
-                depressed |= XMods::Mod1Mask;
-            }
-            if cg_flags.contains(CGEventFlags::CGEventFlagCommand) {
-                depressed |= XMods::Mod4Mask;
-            }
-            if cg_flags.contains(CGEventFlags::CGEventFlagAlphaShift) {
-                depressed |= XMods::LockMask;
-                mods_locked |= XMods::LockMask;
-            }
-
-            // check if pressed or released
-            let state = if depressed > *modifier_state { 1 } else { 0 };
-            *modifier_state = depressed;
-
-            if let Ok(key) = map_key(ev) {
-                let key_event = CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
-                    time: 0,
-                    key,
-                    state,
-                }));
-                result.push(key_event);
-            }
-
-            let modifier_event = KeyboardEvent::Modifiers {
-                depressed: depressed.bits(),
-                latched: 0,
-                locked: mods_locked.bits(),
-                group: 0,
-            };
-
-            result.push(CaptureEvent::Input(Event::Keyboard(modifier_event)));
+            push_flags_changed_events(
+                map_key(ev).ok(),
+                ev.get_flags(),
+                modifier_state,
+                result,
+            );
         }
         CGEventType::MouseMoved => {
             result.push(CaptureEvent::Input(Event::Pointer(map_pointer_event(ev))))
@@ -1188,5 +1222,104 @@ mod tests {
             )
             .unwrap();
         assert_eq!((anchor.x, anchor.y), (2500.0, 1168.0));
+    }
+
+    #[test]
+    fn caps_lock_synthesizes_full_tap_on_every_alpha_shift_toggle() {
+        let caps = scancode::Linux::KeyCapsLock as u32;
+        let lshift = scancode::Linux::KeyLeftShift as u32;
+        let mut mods = XMods::empty();
+
+        // Tap 1: AlphaShift OFF -> ON
+        let mut evs = Vec::new();
+        push_flags_changed_events(
+            Some(caps),
+            CGEventFlags::CGEventFlagAlphaShift,
+            &mut mods,
+            &mut evs,
+        );
+        assert_eq!(
+            evs,
+            vec![
+                CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+                    time: 0,
+                    key: caps,
+                    state: 1,
+                })),
+                CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+                    time: 0,
+                    key: caps,
+                    state: 0,
+                })),
+                CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Modifiers {
+                    depressed: 0,
+                    latched: 0,
+                    locked: XMods::LockMask.bits(),
+                    group: 0,
+                })),
+            ]
+        );
+
+        // Shift down + up while Caps Lock is active
+        evs.clear();
+        push_flags_changed_events(
+            Some(lshift),
+            CGEventFlags::CGEventFlagAlphaShift | CGEventFlags::CGEventFlagShift,
+            &mut mods,
+            &mut evs,
+        );
+        assert_eq!(
+            evs[0],
+            CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+                time: 0,
+                key: lshift,
+                state: 1,
+            }))
+        );
+        evs.clear();
+        push_flags_changed_events(
+            Some(lshift),
+            CGEventFlags::CGEventFlagAlphaShift,
+            &mut mods,
+            &mut evs,
+        );
+        assert_eq!(
+            evs[0],
+            CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+                time: 0,
+                key: lshift,
+                state: 0,
+            }))
+        );
+
+        // Tap 2: AlphaShift ON -> OFF must also synthesize press+release
+        evs.clear();
+        push_flags_changed_events(Some(caps), CGEventFlags::empty(), &mut mods, &mut evs);
+        assert_eq!(
+            evs,
+            vec![
+                CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+                    time: 0,
+                    key: caps,
+                    state: 1,
+                })),
+                CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+                    time: 0,
+                    key: caps,
+                    state: 0,
+                })),
+                CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Modifiers {
+                    depressed: 0,
+                    latched: 0,
+                    locked: 0,
+                    group: 0,
+                })),
+            ]
+        );
+
+        // Redundant event with unchanged AlphaShift emits no duplicate key tap
+        evs.clear();
+        push_flags_changed_events(Some(caps), CGEventFlags::empty(), &mut mods, &mut evs);
+        assert_eq!(evs.len(), 1);
     }
 }

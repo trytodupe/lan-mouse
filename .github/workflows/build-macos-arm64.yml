@@ -13,6 +13,13 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache cargo-bundle
+        id: cache-cargo-bundle
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-bundle
+          key: cargo-bundle-macos-arm64-v1
       - name: Install dependencies
         run: |
           brew install --cask inkscape
@@ -26,6 +33,7 @@ jobs:
       - name: Make icns
         run: scripts/makeicns.sh
       - name: Install cargo-bundle
+        if: steps.cache-cargo-bundle.outputs.cache-hit != 'true'
         run: cargo install cargo-bundle
       - name: Bundle Lan Mouse.app
         run: |
