@@ -20,7 +20,7 @@ use input_event::{
     scancode,
 };
 use keycode::{KeyMap, KeyMapping};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -36,6 +36,7 @@ const DISPLAY_WAKE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const DISPLAY_KEEP_AWAKE_INTERVAL: Duration = Duration::from_secs(30);
 const MODIFIER_RECONCILE_SETTLE: Duration = Duration::from_millis(50);
 const CURSOR_CACHE_TTL: Duration = Duration::from_millis(150);
+const MOTION_COALESCE_INTERVAL: Duration = Duration::from_millis(4);
 const K_IOPM_USER_ACTIVE_LOCAL: u32 = 0;
 const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
 
@@ -69,9 +70,127 @@ pub(crate) struct MacOSEmulation {
     pending_verify_clear: XMods,
     /// timestamp of the last modifier release or WindowServer reconciliation attempt
     last_modifier_reconcile: Option<Instant>,
-    /// local floating-point cursor accumulator to avoid racing async CGEvent::post
-    /// against synchronous WindowServer location reads and losing subpixel deltas
-    virtual_cursor: VirtualCursor,
+    /// local floating-point cursor accumulator and 4ms motion coalescer to avoid
+    /// racing async CGEvent::post against WindowServer reads and flooding EventTaps
+    motion: Rc<RefCell<MotionCoalescer>>,
+    /// scheduled timer handle for flushing coalesced tail motion
+    motion_flush_task: Option<JoinHandle<()>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MotionAction {
+    FlushNow,
+    ScheduleFlush(Duration),
+    Coalesced,
+}
+
+#[derive(Default)]
+struct MotionCoalescer {
+    cursor: VirtualCursor,
+    last_post: Option<Instant>,
+    pending_dx: CGFloat,
+    pending_dy: CGFloat,
+    pending_event_type: Option<CGEventType>,
+    flush_scheduled: bool,
+}
+
+impl MotionCoalescer {
+    fn invalidate(&mut self) {
+        self.cursor.invalidate();
+        self.last_post = None;
+        self.pending_dx = 0.0;
+        self.pending_dy = 0.0;
+        self.pending_event_type = None;
+        self.flush_scheduled = false;
+    }
+
+    fn push_motion(
+        &mut self,
+        now: Instant,
+        dx: CGFloat,
+        dy: CGFloat,
+        event_type: CGEventType,
+    ) -> MotionAction {
+        self.pending_dx += dx;
+        self.pending_dy += dy;
+        self.pending_event_type = Some(event_type);
+
+        let due_in = self
+            .last_post
+            .map(|t| MOTION_COALESCE_INTERVAL.saturating_sub(now.saturating_duration_since(t)))
+            .unwrap_or(Duration::ZERO);
+        if due_in.is_zero() {
+            MotionAction::FlushNow
+        } else if !self.flush_scheduled {
+            self.flush_scheduled = true;
+            MotionAction::ScheduleFlush(due_in)
+        } else {
+            MotionAction::Coalesced
+        }
+    }
+
+    fn take_pending(
+        &mut self,
+        now: Instant,
+        read_system_pos: impl FnOnce() -> Option<CGPoint>,
+        clamp: impl FnOnce(CGFloat, CGFloat, CGFloat, CGFloat) -> (CGFloat, CGFloat),
+    ) -> Option<(CGEventType, CGPoint, i64, i64)> {
+        self.flush_scheduled = false;
+        let event_type = self.pending_event_type.take()?;
+        let dx = std::mem::take(&mut self.pending_dx);
+        let dy = std::mem::take(&mut self.pending_dy);
+        let (pos, int_dx, int_dy) = self.cursor.advance(now, dx, dy, read_system_pos, clamp)?;
+        self.last_post = Some(now);
+        Some((event_type, pos, int_dx, int_dy))
+    }
+
+    fn location_for_button(
+        &mut self,
+        now: Instant,
+        read_system_pos: impl FnOnce() -> Option<CGPoint>,
+    ) -> Option<CGPoint> {
+        self.cursor.location_for_button(now, read_system_pos)
+    }
+}
+
+fn post_motion_event(
+    event_source: &CGEventSource,
+    event_type: CGEventType,
+    mouse_location: CGPoint,
+    int_dx: i64,
+    int_dy: i64,
+) {
+    let event = match CGEvent::new_mouse_event(
+        event_source.clone(),
+        event_type,
+        mouse_location,
+        CGMouseButton::Left,
+    ) {
+        Ok(e) => e,
+        Err(_) => {
+            log::warn!("mouse event creation failed!");
+            return;
+        }
+    };
+    event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, int_dx);
+    event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, int_dy);
+    event.post(CGEventTapLocation::HID);
+}
+
+fn flush_motion_state(event_source: &CGEventSource, motion: &Rc<RefCell<MotionCoalescer>>) {
+    let now = Instant::now();
+    let pending = {
+        let mut coalescer = motion.borrow_mut();
+        let src = event_source.clone();
+        coalescer.take_pending(
+            now,
+            || CGEvent::new(src).ok().map(|e| e.location()),
+            clamp_to_screen_space,
+        )
+    };
+    if let Some((event_type, mouse_location, int_dx, int_dy)) = pending {
+        post_motion_event(event_source, event_type, mouse_location, int_dx, int_dy);
+    }
 }
 
 #[derive(Default)]
@@ -192,8 +311,16 @@ impl MacOSEmulation {
             last_user_activity: None,
             pending_verify_clear: XMods::empty(),
             last_modifier_reconcile: None,
-            virtual_cursor: VirtualCursor::default(),
+            motion: Rc::new(RefCell::new(MotionCoalescer::default())),
+            motion_flush_task: None,
         })
+    }
+
+    fn flush_pending_motion(&mut self) {
+        if let Some(task) = self.motion_flush_task.take() {
+            task.abort();
+        }
+        flush_motion_state(&self.event_source, &self.motion);
     }
 
     fn declare_user_activity(&mut self) {
@@ -687,22 +814,6 @@ impl Emulation for MacOSEmulation {
             Event::Pointer(pointer_event) => {
                 match pointer_event {
                     PointerEvent::Motion { time: _, dx, dy } => {
-                        let now = Instant::now();
-                        let event_source = self.event_source.clone();
-                        let (mouse_location, int_dx, int_dy) = match self.virtual_cursor.advance(
-                            now,
-                            dx,
-                            dy,
-                            || CGEvent::new(event_source).ok().map(|e| e.location()),
-                            clamp_to_screen_space,
-                        ) {
-                            Some(res) => res,
-                            None => {
-                                log::warn!("could not get mouse location!");
-                                return Ok(());
-                            }
-                        };
-
                         // If any button is held, emit a drag event for it;
                         // otherwise emit a normal mouse-moved event.
                         let event_type = self
@@ -711,27 +822,34 @@ impl Emulation for MacOSEmulation {
                             .next()
                             .map(|&btn| drag_event_type(btn))
                             .unwrap_or(CGEventType::MouseMoved);
-                        let event = match CGEvent::new_mouse_event(
-                            self.event_source.clone(),
+
+                        let action = self.motion.borrow_mut().push_motion(
+                            Instant::now(),
+                            dx,
+                            dy,
                             event_type,
-                            mouse_location,
-                            CGMouseButton::Left,
-                        ) {
-                            Ok(e) => e,
-                            Err(_) => {
-                                log::warn!("mouse event creation failed!");
-                                return Ok(());
+                        );
+                        match action {
+                            MotionAction::FlushNow => {
+                                self.flush_pending_motion();
                             }
-                        };
-                        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, int_dx);
-                        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, int_dy);
-                        event.post(CGEventTapLocation::HID);
+                            MotionAction::ScheduleFlush(delay) => {
+                                let event_source = self.event_source.clone();
+                                let motion = self.motion.clone();
+                                self.motion_flush_task = Some(tokio::task::spawn_local(async move {
+                                    tokio::time::sleep(delay).await;
+                                    flush_motion_state(&event_source, &motion);
+                                }));
+                            }
+                            MotionAction::Coalesced => {}
+                        }
                     }
                     PointerEvent::Button {
                         time: _,
                         button,
                         state,
                     } => {
+                        self.flush_pending_motion();
                         // button number for OtherMouse events (3 = back, 4 = forward, etc.)
                         let cg_button_number: Option<i64> = match button {
                             BTN_BACK => Some(3),
@@ -783,7 +901,7 @@ impl Emulation for MacOSEmulation {
                         log::debug!("click_state: {}", self.button_click_state);
                         let now = Instant::now();
                         let event_source = self.event_source.clone();
-                        let location = match self.virtual_cursor.location_for_button(now, || {
+                        let location = match self.motion.borrow_mut().location_for_button(now, || {
                             CGEvent::new(event_source).ok().map(|e| e.location())
                         }) {
                             Some(l) => l,
@@ -832,6 +950,7 @@ impl Emulation for MacOSEmulation {
                         axis,
                         value,
                     } => {
+                        self.flush_pending_motion();
                         let value = if natural_scroll_enabled(&self.natural_scroll_key) {
                             -value as i32
                         } else {
@@ -862,6 +981,7 @@ impl Emulation for MacOSEmulation {
                         event.post(CGEventTapLocation::HID);
                     }
                     PointerEvent::AxisDiscrete120 { axis, value } => {
+                        self.flush_pending_motion();
                         let value = if natural_scroll_enabled(&self.natural_scroll_key) {
                             value
                         } else {
@@ -984,11 +1104,13 @@ impl Emulation for MacOSEmulation {
     }
 
     async fn create(&mut self, _handle: EmulationHandle) {
-        self.virtual_cursor.invalidate();
+        self.flush_pending_motion();
+        self.motion.borrow_mut().invalidate();
     }
 
     async fn destroy(&mut self, _handle: EmulationHandle) {
-        self.virtual_cursor.invalidate();
+        self.flush_pending_motion();
+        self.motion.borrow_mut().invalidate();
         self.cancel_repeat_task().await;
         self.pressed_buttons.clear();
         let prev = self.modifier_state.replace(XMods::empty());
@@ -1103,11 +1225,12 @@ mod tests {
     use super::{
         CURSOR_CACHE_TTL, DISPLAY_KEEP_AWAKE_INTERVAL, DISPLAY_WAKE_RETRY_INTERVAL,
         MAC_KEY_LEFT_COMMAND, MAC_KEY_LEFT_CONTROL, MAC_KEY_LEFT_OPTION, MAC_KEY_LEFT_SHIFT,
-        VirtualCursor, XMods, is_user_activity_event, nearest_display, plan_modifier_reconcile,
-        set_modifiers, should_declare_user_activity, transient_modifier_keycodes, update_modifiers,
+        MOTION_COALESCE_INTERVAL, MotionAction, MotionCoalescer, VirtualCursor, XMods,
+        is_user_activity_event, nearest_display, plan_modifier_reconcile, set_modifiers,
+        should_declare_user_activity, transient_modifier_keycodes, update_modifiers,
     };
     use core_graphics::display::CGPoint;
-    use core_graphics::event::CGEventFlags;
+    use core_graphics::event::{CGEventFlags, CGEventType};
     use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
     use std::cell::Cell;
     use std::time::{Duration, Instant};
@@ -1396,5 +1519,99 @@ mod tests {
             .unwrap();
         assert_eq!(sys_reads, 0);
         assert_eq!((btn_loc.x, btn_loc.y), (125.5, 89.5));
+    }
+
+    #[test]
+    fn motion_coalescer_flushes_first_immediately_then_batches_within_interval() {
+        let mut coalescer = MotionCoalescer::default();
+        let t0 = Instant::now();
+        let clamp = |x: f64, y: f64, dx: f64, dy: f64| (x + dx, y + dy);
+
+        // First motion after idle flushes immediately (zero added latency).
+        assert_eq!(
+            coalescer.push_motion(t0, 2.0, -1.0, CGEventType::MouseMoved),
+            MotionAction::FlushNow
+        );
+        let (_, pos, dx, dy) = coalescer
+            .take_pending(t0, || Some(CGPoint::new(100.0, 200.0)), clamp)
+            .unwrap();
+        assert_eq!((pos.x, pos.y, dx, dy), (102.0, 199.0, 2, -1));
+
+        // Subsequent packets within 4ms schedule a single timer and coalesce deltas.
+        assert_eq!(
+            coalescer.push_motion(
+                t0 + Duration::from_millis(1),
+                1.5,
+                0.5,
+                CGEventType::MouseMoved
+            ),
+            MotionAction::ScheduleFlush(Duration::from_millis(3))
+        );
+        assert_eq!(
+            coalescer.push_motion(
+                t0 + Duration::from_millis(2),
+                2.5,
+                -0.5,
+                CGEventType::MouseMoved
+            ),
+            MotionAction::Coalesced
+        );
+        assert_eq!(
+            coalescer.push_motion(
+                t0 + Duration::from_millis(3),
+                3.0,
+                1.0,
+                CGEventType::MouseMoved
+            ),
+            MotionAction::Coalesced
+        );
+
+        // Scheduled timer fires at t0 + 4ms and emits the full combined delta in one event.
+        let t_flush = t0 + MOTION_COALESCE_INTERVAL;
+        let (_, pos, dx, dy) = coalescer
+            .take_pending(t_flush, || Some(CGPoint::new(100.0, 200.0)), clamp)
+            .unwrap();
+        assert_eq!((pos.x, pos.y, dx, dy), (109.0, 200.0, 7, 1));
+        assert!(
+            coalescer
+                .take_pending(t_flush, || Some(CGPoint::new(100.0, 200.0)), clamp)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn motion_coalescer_flushes_pending_before_button_click() {
+        let mut coalescer = MotionCoalescer::default();
+        let t0 = Instant::now();
+        let clamp = |x: f64, y: f64, dx: f64, dy: f64| (x + dx, y + dy);
+
+        assert_eq!(
+            coalescer.push_motion(t0, 5.0, 0.0, CGEventType::MouseMoved),
+            MotionAction::FlushNow
+        );
+        coalescer
+            .take_pending(t0, || Some(CGPoint::new(10.0, 20.0)), clamp)
+            .unwrap();
+
+        // Motion arrives 1ms later and is buffered, then a button click arrives at 2ms.
+        assert_eq!(
+            coalescer.push_motion(
+                t0 + Duration::from_millis(1),
+                12.0,
+                -4.0,
+                CGEventType::MouseMoved
+            ),
+            MotionAction::ScheduleFlush(Duration::from_millis(3))
+        );
+        let t_click = t0 + Duration::from_millis(2);
+        let (_, pos, dx, dy) = coalescer
+            .take_pending(t_click, || Some(CGPoint::new(10.0, 20.0)), clamp)
+            .unwrap();
+        assert_eq!((pos.x, pos.y, dx, dy), (27.0, 16.0, 12, -4));
+
+        let btn_loc = coalescer
+            .location_for_button(t_click, || Some(CGPoint::new(10.0, 20.0)))
+            .unwrap();
+        assert_eq!((btn_loc.x, btn_loc.y), (27.0, 16.0));
     }
 }
