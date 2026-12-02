@@ -2,8 +2,10 @@ use super::{Emulation, EmulationHandle, error::EmulationError};
 use async_trait::async_trait;
 use bitflags::bitflags;
 use core_foundation::{base::TCFType, string::CFString};
+use core_foundation_sys::base::{CFGetTypeID, CFRelease};
+use core_foundation_sys::number::{CFNumberGetTypeID, CFNumberGetValue, kCFNumberFloat64Type};
 use core_foundation_sys::preferences::{
-    CFPreferencesGetAppBooleanValue, kCFPreferencesAnyApplication,
+    CFPreferencesCopyAppValue, CFPreferencesGetAppBooleanValue, kCFPreferencesAnyApplication,
 };
 use core_foundation_sys::string::CFStringRef;
 use core_graphics::base::CGFloat;
@@ -37,6 +39,7 @@ const DISPLAY_KEEP_AWAKE_INTERVAL: Duration = Duration::from_secs(30);
 const MODIFIER_RECONCILE_SETTLE: Duration = Duration::from_millis(50);
 const CURSOR_CACHE_TTL: Duration = Duration::from_millis(150);
 const MOTION_COALESCE_INTERVAL: Duration = Duration::from_millis(4);
+const MOUSE_SCALING_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const K_IOPM_USER_ACTIVE_LOCAL: u32 = 0;
 const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
 
@@ -75,6 +78,64 @@ pub(crate) struct MacOSEmulation {
     motion: Rc<RefCell<MotionCoalescer>>,
     /// scheduled timer handle for flushing coalesced tail motion
     motion_flush_task: Option<JoinHandle<()>>,
+    /// cached macOS `com.apple.mouse.scaling` preference applied to incoming motion
+    mouse_scaling: CachedMouseScaling,
+}
+
+struct CachedMouseScaling {
+    key: CFString,
+    value: f64,
+    last_refreshed: Option<Instant>,
+}
+
+impl CachedMouseScaling {
+    fn new() -> Self {
+        Self {
+            key: CFString::new("com.apple.mouse.scaling"),
+            value: 1.0,
+            last_refreshed: None,
+        }
+    }
+
+    fn get(&mut self, now: Instant) -> f64 {
+        let stale = self
+            .last_refreshed
+            .is_none_or(|t| now.saturating_duration_since(t) >= MOUSE_SCALING_REFRESH_INTERVAL);
+        if stale {
+            self.value = sanitize_mouse_scaling(read_macos_mouse_scaling(&self.key));
+            self.last_refreshed = Some(now);
+        }
+        self.value
+    }
+}
+
+fn sanitize_mouse_scaling(raw: Option<f64>) -> f64 {
+    match raw {
+        Some(v) if v.is_finite() && v > 0.0 => v,
+        _ => 1.0,
+    }
+}
+
+fn read_macos_mouse_scaling(key: &CFString) -> Option<f64> {
+    unsafe {
+        let value = CFPreferencesCopyAppValue(key.as_concrete_TypeRef(), kCFPreferencesAnyApplication);
+        if value.is_null() {
+            return None;
+        }
+        let result = if CFGetTypeID(value) == CFNumberGetTypeID() {
+            let mut scaling: f64 = 0.0;
+            let ok = CFNumberGetValue(
+                value.cast(),
+                kCFNumberFloat64Type,
+                (&mut scaling as *mut f64).cast(),
+            );
+            ok.then_some(scaling)
+        } else {
+            None
+        };
+        CFRelease(value);
+        result
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -313,6 +374,7 @@ impl MacOSEmulation {
             last_modifier_reconcile: None,
             motion: Rc::new(RefCell::new(MotionCoalescer::default())),
             motion_flush_task: None,
+            mouse_scaling: CachedMouseScaling::new(),
         })
     }
 
@@ -823,10 +885,12 @@ impl Emulation for MacOSEmulation {
                             .map(|&btn| drag_event_type(btn))
                             .unwrap_or(CGEventType::MouseMoved);
 
+                        let now = Instant::now();
+                        let scale = self.mouse_scaling.get(now);
                         let action = self.motion.borrow_mut().push_motion(
-                            Instant::now(),
-                            dx,
-                            dy,
+                            now,
+                            dx * scale,
+                            dy * scale,
                             event_type,
                         );
                         match action {
@@ -1613,5 +1677,21 @@ mod tests {
             .location_for_button(t_click, || Some(CGPoint::new(10.0, 20.0)))
             .unwrap();
         assert_eq!((btn_loc.x, btn_loc.y), (27.0, 16.0));
+    }
+
+    #[test]
+    fn mouse_scaling_sanitizes_invalid_values() {
+        use super::{CachedMouseScaling, sanitize_mouse_scaling};
+
+        assert_eq!(sanitize_mouse_scaling(Some(1.5)), 1.5);
+        assert_eq!(sanitize_mouse_scaling(None), 1.0);
+        assert_eq!(sanitize_mouse_scaling(Some(0.0)), 1.0);
+        assert_eq!(sanitize_mouse_scaling(Some(-1.0)), 1.0);
+        assert_eq!(sanitize_mouse_scaling(Some(f64::NAN)), 1.0);
+        assert_eq!(sanitize_mouse_scaling(Some(f64::INFINITY)), 1.0);
+
+        let mut cached = CachedMouseScaling::new();
+        let val = cached.get(Instant::now());
+        assert!(val.is_finite() && val > 0.0);
     }
 }

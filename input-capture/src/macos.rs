@@ -6,7 +6,12 @@ use core_foundation::{
     date::CFTimeInterval,
     number::{CFBooleanRef, kCFBooleanTrue},
     runloop::{CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes},
-    string::{CFStringCreateWithCString, CFStringRef, kCFStringEncodingUTF8},
+    string::{CFString, CFStringCreateWithCString, CFStringRef, kCFStringEncodingUTF8},
+};
+use core_foundation_sys::{
+    base::CFGetTypeID,
+    number::{CFNumberGetTypeID, CFNumberGetValue, kCFNumberFloat64Type},
+    preferences::{CFPreferencesCopyAppValue, kCFPreferencesAnyApplication},
 };
 use core_graphics::{
     base::{CGError, kCGErrorFailure, kCGErrorSuccess},
@@ -32,6 +37,7 @@ use std::{
     sync::{Arc, OnceLock},
     task::{Context, Poll, ready},
     thread::{self},
+    time::{Duration, Instant},
 };
 use tokio::sync::{
     Mutex, Notify,
@@ -121,6 +127,67 @@ struct InputCaptureState {
     display_ids: Vec<CGDirectDisplayID>,
     /// current state of modifier keys
     modifier_state: XMods,
+    /// cached macOS `com.apple.mouse.scaling` preference stripped from captured deltas
+    mouse_scaling: CachedMouseScaling,
+}
+
+const MOUSE_SCALING_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Debug)]
+struct CachedMouseScaling {
+    value: f64,
+    last_refreshed: Option<Instant>,
+}
+
+impl CachedMouseScaling {
+    fn new() -> Self {
+        Self {
+            value: 1.0,
+            last_refreshed: None,
+        }
+    }
+
+    fn get(&mut self, now: Instant) -> f64 {
+        let stale = self
+            .last_refreshed
+            .is_none_or(|t| now.saturating_duration_since(t) >= MOUSE_SCALING_REFRESH_INTERVAL);
+        if stale {
+            let key = CFString::new("com.apple.mouse.scaling");
+            self.value = sanitize_mouse_scaling(read_macos_mouse_scaling(&key));
+            self.last_refreshed = Some(now);
+        }
+        self.value
+    }
+}
+
+fn sanitize_mouse_scaling(raw: Option<f64>) -> f64 {
+    match raw {
+        Some(v) if v.is_finite() && v > 0.0 => v,
+        _ => 1.0,
+    }
+}
+
+fn read_macos_mouse_scaling(key: &CFString) -> Option<f64> {
+    unsafe {
+        let value =
+            CFPreferencesCopyAppValue(key.as_concrete_TypeRef(), kCFPreferencesAnyApplication);
+        if value.is_null() {
+            return None;
+        }
+        let result = if CFGetTypeID(value) == CFNumberGetTypeID() {
+            let mut scaling: f64 = 0.0;
+            let ok = CFNumberGetValue(
+                value.cast(),
+                kCFNumberFloat64Type,
+                (&mut scaling as *mut f64).cast(),
+            );
+            ok.then_some(scaling)
+        } else {
+            None
+        };
+        CFRelease(value);
+        result
+    }
 }
 
 #[derive(Debug)]
@@ -141,6 +208,7 @@ impl InputCaptureState {
             bounds: Bounds::default(),
             display_ids: Vec::new(),
             modifier_state: Default::default(),
+            mouse_scaling: CachedMouseScaling::new(),
         }
     }
 
@@ -378,12 +446,13 @@ fn get_events(
     ev: &CGEvent,
     result: &mut Vec<CaptureEvent>,
     modifier_state: &mut XMods,
+    mouse_scaling: f64,
 ) -> Result<(), CaptureError> {
-    fn map_pointer_event(ev: &CGEvent) -> PointerEvent {
+    fn map_pointer_event(ev: &CGEvent, mouse_scaling: f64) -> PointerEvent {
         PointerEvent::Motion {
             time: 0,
-            dx: ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X),
-            dy: ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y),
+            dx: ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X) / mouse_scaling,
+            dy: ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y) / mouse_scaling,
         }
     }
 
@@ -421,16 +490,28 @@ fn get_events(
             );
         }
         CGEventType::MouseMoved => {
-            result.push(CaptureEvent::Input(Event::Pointer(map_pointer_event(ev))))
+            result.push(CaptureEvent::Input(Event::Pointer(map_pointer_event(
+                ev,
+                mouse_scaling,
+            ))))
         }
         CGEventType::LeftMouseDragged => {
-            result.push(CaptureEvent::Input(Event::Pointer(map_pointer_event(ev))))
+            result.push(CaptureEvent::Input(Event::Pointer(map_pointer_event(
+                ev,
+                mouse_scaling,
+            ))))
         }
         CGEventType::RightMouseDragged => {
-            result.push(CaptureEvent::Input(Event::Pointer(map_pointer_event(ev))))
+            result.push(CaptureEvent::Input(Event::Pointer(map_pointer_event(
+                ev,
+                mouse_scaling,
+            ))))
         }
         CGEventType::OtherMouseDragged => {
-            result.push(CaptureEvent::Input(Event::Pointer(map_pointer_event(ev))))
+            result.push(CaptureEvent::Input(Event::Pointer(map_pointer_event(
+                ev,
+                mouse_scaling,
+            ))))
         }
         CGEventType::LeftMouseDown => {
             result.push(CaptureEvent::Input(Event::Pointer(PointerEvent::Button {
@@ -637,11 +718,13 @@ fn create_event_tap<'a>(
         // Are we in a client?
         if let Some(current_pos) = state.current_pos {
             capture_position = Some(current_pos);
+            let mouse_scaling = state.mouse_scaling.get(Instant::now());
             get_events(
                 &event_type,
                 cg_ev,
                 &mut res_events,
                 &mut state.modifier_state,
+                mouse_scaling,
             )
             .unwrap_or_else(|e| {
                 log::error!("Failed to get events: {e}");
@@ -1321,5 +1404,19 @@ mod tests {
         evs.clear();
         push_flags_changed_events(Some(caps), CGEventFlags::empty(), &mut mods, &mut evs);
         assert_eq!(evs.len(), 1);
+    }
+
+    #[test]
+    fn mouse_scaling_sanitizes_invalid_values() {
+        assert_eq!(sanitize_mouse_scaling(Some(1.5)), 1.5);
+        assert_eq!(sanitize_mouse_scaling(None), 1.0);
+        assert_eq!(sanitize_mouse_scaling(Some(0.0)), 1.0);
+        assert_eq!(sanitize_mouse_scaling(Some(-1.0)), 1.0);
+        assert_eq!(sanitize_mouse_scaling(Some(f64::NAN)), 1.0);
+        assert_eq!(sanitize_mouse_scaling(Some(f64::INFINITY)), 1.0);
+
+        let mut cached = CachedMouseScaling::new();
+        let val = cached.get(Instant::now());
+        assert!(val.is_finite() && val > 0.0);
     }
 }
